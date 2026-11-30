@@ -13,12 +13,12 @@
 #![warn(missing_docs)]
 
 use may::coroutine;
+use may::sync::AtomicOption;
 use rcu_list::d_list::{LinkedList, StaticEntry};
-use rcu_list::rcu_cell::RcuCell;
 
 use std::time::{Duration, Instant};
 
-type CoNode = RcuCell<coroutine::JoinHandle<()>>;
+type CoNode = AtomicOption<coroutine::JoinHandle<()>>;
 type CoList = LinkedList<CoNode>;
 
 /// A collection of managed sub coroutines.
@@ -116,7 +116,7 @@ impl Manager {
         // Register the sub coroutine before spawning it. If we registered it
         // from inside the coroutine instead, a manager dropped right after
         // `add` could observe an empty list and leak the child.
-        let entry = self.co_list.push_front(RcuCell::none()).into_static();
+        let entry = self.co_list.push_front(AtomicOption::none()).into_static();
         let child_entry = entry.clone();
 
         let co = unsafe {
@@ -129,7 +129,7 @@ impl Manager {
         match co {
             // setup the JoinHandle
             Ok(co) => {
-                entry.write(co);
+                entry.store(co);
             }
             Err(err) => {
                 // no coroutine was started, so drop the registration
@@ -179,7 +179,7 @@ impl Manager {
         let closure: Box<dyn FnOnce() + Send> = std::mem::transmute(closure);
 
         // Register before spawning for the same reason as `add`.
-        let entry = self.co_list.push_front(RcuCell::none()).into_static();
+        let entry = self.co_list.push_front(AtomicOption::none()).into_static();
         let child_entry = entry.clone();
 
         let co = unsafe {
@@ -192,7 +192,7 @@ impl Manager {
         match co {
             // setup the JoinHandle
             Ok(co) => {
-                entry.write(co);
+                entry.store(co);
             }
             Err(err) => {
                 // no coroutine was started, so drop the registration
@@ -213,9 +213,10 @@ impl Drop for Manager {
         let mut sub_coroutines = Vec::new();
         // Cancel every child before waiting for any of them to finish.
         self.co_list.iter().for_each(|co| {
-            let co = co.read().unwrap();
-            unsafe { co.coroutine().cancel() };
-            sub_coroutines.push(co);
+            if let Some(co) = co.take() {
+                unsafe { co.coroutine().cancel() };
+                sub_coroutines.push(co);
+            }
         });
 
         // Wait for all children to finish after sending cancellation.
