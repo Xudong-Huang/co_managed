@@ -13,49 +13,15 @@
 #![warn(missing_docs)]
 
 use may::coroutine;
-use rcu_list::d_list::{LinkedList, StaticEntry};
+use parking_lot::Mutex;
+use slab::Slab;
+use thread_local::ThreadLocal;
 
-use std::cell::UnsafeCell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Inline slot holding a child coroutine's `JoinHandle` without extra heap boxing.
-struct CoSlot(UnsafeCell<Option<coroutine::JoinHandle<()>>>);
-
-// SAFETY: Concurrent access to the inner `Option<JoinHandle<()>>` is prevented
-// by the Manager lifecycle: only the spawning `add`/`add_unsafe` call writes via
-// `store` (before returning), `SubCo::drop` only unlinks the node and never
-// accesses the slot, and only `Manager::drop` (`&mut self`) calls `take`.
-unsafe impl Sync for CoSlot {}
-
-impl CoSlot {
-    #[inline]
-    fn none() -> Self {
-        CoSlot(UnsafeCell::new(None))
-    }
-
-    /// Stores the spawned coroutine's join handle into this slot.
-    ///
-    /// # Safety
-    ///
-    /// No other code may read or write this slot concurrently.
-    #[inline]
-    unsafe fn store(&self, handle: coroutine::JoinHandle<()>) {
-        *self.0.get() = Some(handle);
-    }
-
-    /// Takes the join handle out of this slot, leaving `None`.
-    ///
-    /// # Safety
-    ///
-    /// No other code may read or write this slot concurrently.
-    #[inline]
-    unsafe fn take(&self) -> Option<coroutine::JoinHandle<()>> {
-        (*self.0.get()).take()
-    }
-}
-
-type CoNode = CoSlot;
-type CoList = LinkedList<CoNode>;
+type CoSlab = Slab<Option<coroutine::JoinHandle<()>>>;
+type Shard = Arc<Mutex<CoSlab>>;
 
 /// A collection of managed sub coroutines.
 ///
@@ -63,8 +29,9 @@ type CoList = LinkedList<CoNode>;
 /// [`add_unsafe`](Manager::add_unsafe) is tracked by the manager until it
 /// finishes. Tracking is dynamic: a coroutine that exits removes itself, so a
 /// long-lived manager does not accumulate finished coroutines. Sub coroutines
-/// are tracked in a concurrent RCU linked list whose writers take a per-node
-/// lock, so `add` may be called concurrently from several coroutines.
+/// are tracked in thread-local sharded slabs protected by per-shard mutexes, so
+/// `add` may be called concurrently from several threads or coroutines without
+/// a global lock.
 ///
 /// Dropping the manager cancels every coroutine that is still running and
 /// blocks until all of them have finished. This ties the lifetime of the child
@@ -90,7 +57,7 @@ type CoList = LinkedList<CoNode>;
 /// forever.
 #[derive(Default)]
 pub struct Manager {
-    co_list: CoList,
+    shards: ThreadLocal<Shard>,
 }
 
 impl Manager {
@@ -108,7 +75,46 @@ impl Manager {
     /// ```
     pub fn new() -> Self {
         Manager {
-            co_list: Default::default(),
+            shards: ThreadLocal::new(),
+        }
+    }
+
+    fn spawn_managed<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        // Register the sub coroutine before spawning it. If we registered it
+        // from inside the coroutine instead, a manager dropped right after
+        // `add` could observe empty shards and leak the child.
+        let shard = self.shards.get_or(|| Arc::new(Mutex::new(Slab::new())));
+        let key = shard.lock().insert(None);
+        let child_shard = Arc::clone(shard);
+
+        let co = unsafe {
+            coroutine::Builder::new().spawn(move || {
+                let _sub_co = SubCo {
+                    shard: child_shard,
+                    key,
+                };
+                f();
+            })
+        };
+
+        match co {
+            // Setup the JoinHandle. Because only this thread inserts into
+            // `shard` and `Builder::spawn` does not yield, `key` cannot be
+            // reused before this call returns. If the child already finished
+            // and `SubCo::drop` removed `key`, simply drop `co`.
+            Ok(co) => {
+                if let Some(slot) = shard.lock().get_mut(key) {
+                    *slot = Some(co);
+                }
+            }
+            Err(err) => {
+                // No coroutine was started, so drop the registration.
+                shard.lock().remove(key);
+                panic!("failed to spawn sub coroutine: {err}");
+            }
         }
     }
 
@@ -149,32 +155,7 @@ impl Manager {
     where
         F: FnOnce() + Send + 'static,
     {
-        // Register the sub coroutine before spawning it. If we registered it
-        // from inside the coroutine instead, a manager dropped right after
-        // `add` could observe an empty list and leak the child.
-        let entry = self.co_list.push_front(CoSlot::none()).into_static();
-        let child_entry = entry.clone();
-
-        let co = unsafe {
-            coroutine::Builder::new().spawn(move || {
-                let _sub_co = SubCo { entry: child_entry };
-                f();
-            })
-        };
-
-        match co {
-            // setup the JoinHandle
-            Ok(co) => unsafe {
-                // SAFETY: Only this `add` call writes to this entry, and
-                // `Manager::drop` (`&mut self`) cannot run concurrently.
-                entry.store(co);
-            },
-            Err(err) => {
-                // no coroutine was started, so drop the registration
-                entry.remove();
-                panic!("failed to spawn sub coroutine: {err}");
-            }
-        }
+        self.spawn_managed(f);
     }
 
     /// Spawns `f` as a managed sub coroutine, allowing it to borrow data that
@@ -216,30 +197,7 @@ impl Manager {
         let closure: Box<dyn FnOnce() + Send + 'a> = Box::new(f);
         let closure: Box<dyn FnOnce() + Send> = std::mem::transmute(closure);
 
-        // Register before spawning for the same reason as `add`.
-        let entry = self.co_list.push_front(CoSlot::none()).into_static();
-        let child_entry = entry.clone();
-
-        let co = unsafe {
-            coroutine::Builder::new().spawn(move || {
-                let _sub_co = SubCo { entry: child_entry };
-                closure()
-            })
-        };
-
-        match co {
-            // setup the JoinHandle
-            Ok(co) => unsafe {
-                // SAFETY: Only this `add_unsafe` call writes to this entry,
-                // and `Manager::drop` (`&mut self`) cannot run concurrently.
-                entry.store(co);
-            },
-            Err(err) => {
-                // no coroutine was started, so drop the registration
-                entry.remove();
-                panic!("failed to spawn sub coroutine: {err}");
-            }
-        }
+        self.spawn_managed(closure);
     }
 }
 
@@ -247,20 +205,22 @@ impl Drop for Manager {
     // when parent exit would call this drop
     fn drop(&mut self) {
         // Every child is registered before `add` returns, and the manager
-        // cannot be dropped while an `add` borrow is outstanding, so the list
-        // is complete here and no new entries can appear during teardown.
+        // cannot be dropped while an `add` borrow is outstanding, so the shards
+        // are complete here and no new entries can appear during teardown.
 
         let mut sub_coroutines = Vec::new();
         // Cancel every child before waiting for any of them to finish.
-        self.co_list.iter().for_each(|co| {
-            // SAFETY: `Manager::drop` holds `&mut self`, so no `add` is active,
-            // `SubCo::drop` never accesses `CoSlot`, and `iter()` visits each
-            // node at most once.
-            if let Some(co) = unsafe { co.take() } {
-                unsafe { co.coroutine().cancel() };
-                sub_coroutines.push(co);
+        // Drop each shard lock before `co.wait()` so finishing children can
+        // remove their entries in `SubCo::drop` without deadlocking.
+        for shard in self.shards.iter_mut() {
+            let mut guard = shard.lock();
+            for (_, slot) in guard.iter_mut() {
+                if let Some(co) = slot.take() {
+                    unsafe { co.coroutine().cancel() };
+                    sub_coroutines.push(co);
+                }
             }
-        });
+        }
 
         // Wait for all children to finish after sending cancellation.
         //
@@ -297,7 +257,7 @@ impl Drop for Manager {
         let mut last_warn = start;
         let mut retries = 0;
 
-        while !self.co_list.is_empty() {
+        while !self.shards.iter_mut().all(|shard| shard.lock().is_empty()) {
             if retries < SPIN_RETRIES {
                 std::thread::yield_now();
                 retries += 1;
@@ -308,10 +268,10 @@ impl Drop for Manager {
             let now = Instant::now();
             if now.duration_since(last_warn) >= WARN_INTERVAL {
                 last_warn = now;
+                let remaining: usize = self.shards.iter_mut().map(|shard| shard.lock().len()).sum();
                 eprintln!(
-                    "co_managed: warning: manager teardown has been waiting for {} sub \
+                    "co_managed: warning: manager teardown has been waiting for {remaining} sub \
                      coroutine(s) to unregister for {:?}",
-                    self.co_list.iter().count(),
                     now.duration_since(start),
                 );
             }
@@ -324,19 +284,20 @@ impl Drop for Manager {
 /// [`Manager::add`] and [`Manager::add_unsafe`] create one of these inside
 /// every spawned sub coroutine. It is dropped when the coroutine finishes,
 /// whether normally, by panicking, or by being cancelled. Dropping the guard
-/// unlinks the coroutine's entry from the manager, so a later teardown will
-/// not visit it.
+/// removes the coroutine's entry from its shard, so a later teardown will not
+/// visit it.
 ///
 /// Values of this type are created by the crate and cannot be constructed
 /// directly.
 pub struct SubCo {
-    entry: StaticEntry<CoNode>,
+    shard: Shard,
+    key: usize,
 }
 
 impl Drop for SubCo {
     // when the sub coroutine finished will trigger this drop
     fn drop(&mut self) {
-        self.entry.remove();
+        self.shard.lock().remove(self.key);
     }
 }
 
@@ -455,5 +416,91 @@ mod tests {
         unsafe { j.coroutine().cancel() };
         j.wait();
         println!("parent exit");
+    }
+
+    /// Children that finish immediately (potentially before `spawn` returns on
+    /// the parent) must unregister cleanly without leaving entries behind.
+    #[test]
+    fn fast_finishing_children_unregister() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut manager = Manager::new();
+
+        for _ in 0..500 {
+            let counter = completed.clone();
+            manager.add(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+
+        // Wait until all children have completed on their own.
+        while completed.load(Ordering::SeqCst) < 500 {
+            std::thread::yield_now();
+        }
+        // Wait briefly for `SubCo::drop` on worker threads to drain shards.
+        while !manager.shards.iter_mut().all(|s| s.lock().is_empty()) {
+            std::thread::yield_now();
+        }
+
+        drop(manager);
+        assert_eq!(completed.load(Ordering::SeqCst), 500);
+    }
+
+    /// Concurrent `add` calls from multiple OS threads populate separate shards
+    /// and are all cancelled on `Manager::drop`.
+    #[test]
+    fn concurrent_add_across_threads() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(Manager::new());
+
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let manager = manager.clone();
+                let dropped = dropped.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        let counter = dropped.clone();
+                        manager.add(move || {
+                            struct Guard(Arc<AtomicUsize>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            let _guard = Guard(counter);
+                            loop {
+                                coroutine::sleep(Duration::from_millis(1));
+                            }
+                        });
+                    }
+                })
+            })
+            .collect();
+
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        drop(manager);
+        assert_eq!(dropped.load(Ordering::SeqCst), 200);
+    }
+
+    #[test]
+    fn add_unsafe_borrows_stack_data() {
+        let local = AtomicUsize::new(0);
+        let manager = Manager::new();
+
+        for _ in 0..20 {
+            unsafe {
+                manager.add_unsafe(|| {
+                    local.fetch_add(1, Ordering::SeqCst);
+                    loop {
+                        coroutine::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+        }
+
+        drop(manager);
+        assert_eq!(local.load(Ordering::SeqCst), 20);
     }
 }

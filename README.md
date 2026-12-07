@@ -12,9 +12,9 @@ A `Manager` owns a dynamic set of child coroutines:
 - **No waiting while running.** Unlike a scoped spawn, the parent does not wait
   for its children; children are only awaited during teardown.
 
-Children are tracked in a concurrent RCU linked list whose writers take a
-per-node lock, so `add` can be called concurrently from several coroutines and
-finished children unlink themselves without a global lock.
+Children are tracked in thread-local sharded slabs protected by per-shard
+mutexes, so `add` can be called concurrently from several threads or coroutines
+and finished children remove themselves without taking a global lock.
 
 [![Build Status](https://github.com/Xudong-Huang/co_managed/workflows/CI/badge.svg)](https://github.com/Xudong-Huang/co_managed/actions?query=workflow%3ACI)
 [![Current Crates.io Version](https://img.shields.io/crates/v/co_managed.svg)](https://crates.io/crates/co_managed)
@@ -84,13 +84,13 @@ cargo run --example main
 
 ## How it works
 
-`Manager::add` first inserts a slot into the manager's RCU linked list, then
+`Manager::add` first reserves a slot in the calling thread's slab shard, then
 spawns a coroutine with `may`. Registering before spawning means a manager
 dropped immediately after `add` still sees and cancels the child. The spawned
-coroutine owns a `SubCo` guard that removes the slot when the closure returns
-or unwinds, so the list contains only the coroutines that are still alive.
-Dropping the `Manager` walks the list, cancels each coroutine, waits for it to
-finish, and yields until the list is empty.
+coroutine owns a `SubCo` guard that removes the slot from its shard when the
+closure returns or unwinds, so the shards contain only the coroutines that are
+still alive. Dropping the `Manager` walks every shard, cancels each coroutine,
+waits for it to finish, and backs off until all shards are empty.
 
 ## Caveats
 
