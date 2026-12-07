@@ -14,3 +14,10 @@ license = "MIT/Apache-2.0"
 [dependencies]
 may = "0.3"
 rcu_list = "0.2.3"
+
+[features]
+nightly = []
+
+[[bench]]
+name = "manager"
+required-features = ["nightly"]

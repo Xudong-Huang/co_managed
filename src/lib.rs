@@ -456,4 +456,86 @@ mod tests {
         j.wait();
         println!("parent exit");
     }
+
+    /// Children that finish immediately must unregister without leaving entries behind.
+    #[test]
+    fn fast_finishing_children_unregister() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let manager = Manager::new();
+
+        for _ in 0..500 {
+            let counter = completed.clone();
+            manager.add(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+
+        while completed.load(Ordering::SeqCst) < 500 {
+            std::thread::yield_now();
+        }
+        while !manager.co_list.is_empty() {
+            std::thread::yield_now();
+        }
+
+        drop(manager);
+        assert_eq!(completed.load(Ordering::SeqCst), 500);
+    }
+
+    /// Concurrent `add` calls from multiple OS threads must all be cancelled on drop.
+    #[test]
+    fn concurrent_add_across_threads() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(Manager::new());
+
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let manager = manager.clone();
+                let dropped = dropped.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        let counter = dropped.clone();
+                        manager.add(move || {
+                            struct Guard(Arc<AtomicUsize>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            let _guard = Guard(counter);
+                            loop {
+                                coroutine::sleep(Duration::from_millis(1));
+                            }
+                        });
+                    }
+                })
+            })
+            .collect();
+
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        drop(manager);
+        assert_eq!(dropped.load(Ordering::SeqCst), 200);
+    }
+
+    #[test]
+    fn add_unsafe_borrows_stack_data() {
+        let local = AtomicUsize::new(0);
+        let manager = Manager::new();
+
+        for _ in 0..20 {
+            unsafe {
+                manager.add_unsafe(|| {
+                    local.fetch_add(1, Ordering::SeqCst);
+                    loop {
+                        coroutine::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+        }
+
+        drop(manager);
+        assert_eq!(local.load(Ordering::SeqCst), 20);
+    }
 }
