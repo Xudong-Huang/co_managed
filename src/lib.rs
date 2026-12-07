@@ -13,12 +13,48 @@
 #![warn(missing_docs)]
 
 use may::coroutine;
-use may::sync::AtomicOption;
 use rcu_list::d_list::{LinkedList, StaticEntry};
 
+use std::cell::UnsafeCell;
 use std::time::{Duration, Instant};
 
-type CoNode = AtomicOption<coroutine::JoinHandle<()>>;
+/// Inline slot holding a child coroutine's `JoinHandle` without extra heap boxing.
+struct CoSlot(UnsafeCell<Option<coroutine::JoinHandle<()>>>);
+
+// SAFETY: Concurrent access to the inner `Option<JoinHandle<()>>` is prevented
+// by the Manager lifecycle: only the spawning `add`/`add_unsafe` call writes via
+// `store` (before returning), `SubCo::drop` only unlinks the node and never
+// accesses the slot, and only `Manager::drop` (`&mut self`) calls `take`.
+unsafe impl Sync for CoSlot {}
+
+impl CoSlot {
+    #[inline]
+    fn none() -> Self {
+        CoSlot(UnsafeCell::new(None))
+    }
+
+    /// Stores the spawned coroutine's join handle into this slot.
+    ///
+    /// # Safety
+    ///
+    /// No other code may read or write this slot concurrently.
+    #[inline]
+    unsafe fn store(&self, handle: coroutine::JoinHandle<()>) {
+        *self.0.get() = Some(handle);
+    }
+
+    /// Takes the join handle out of this slot, leaving `None`.
+    ///
+    /// # Safety
+    ///
+    /// No other code may read or write this slot concurrently.
+    #[inline]
+    unsafe fn take(&self) -> Option<coroutine::JoinHandle<()>> {
+        (*self.0.get()).take()
+    }
+}
+
+type CoNode = CoSlot;
 type CoList = LinkedList<CoNode>;
 
 /// A collection of managed sub coroutines.
@@ -116,7 +152,7 @@ impl Manager {
         // Register the sub coroutine before spawning it. If we registered it
         // from inside the coroutine instead, a manager dropped right after
         // `add` could observe an empty list and leak the child.
-        let entry = self.co_list.push_front(AtomicOption::none()).into_static();
+        let entry = self.co_list.push_front(CoSlot::none()).into_static();
         let child_entry = entry.clone();
 
         let co = unsafe {
@@ -128,9 +164,11 @@ impl Manager {
 
         match co {
             // setup the JoinHandle
-            Ok(co) => {
+            Ok(co) => unsafe {
+                // SAFETY: Only this `add` call writes to this entry, and
+                // `Manager::drop` (`&mut self`) cannot run concurrently.
                 entry.store(co);
-            }
+            },
             Err(err) => {
                 // no coroutine was started, so drop the registration
                 entry.remove();
@@ -179,7 +217,7 @@ impl Manager {
         let closure: Box<dyn FnOnce() + Send> = std::mem::transmute(closure);
 
         // Register before spawning for the same reason as `add`.
-        let entry = self.co_list.push_front(AtomicOption::none()).into_static();
+        let entry = self.co_list.push_front(CoSlot::none()).into_static();
         let child_entry = entry.clone();
 
         let co = unsafe {
@@ -191,9 +229,11 @@ impl Manager {
 
         match co {
             // setup the JoinHandle
-            Ok(co) => {
+            Ok(co) => unsafe {
+                // SAFETY: Only this `add_unsafe` call writes to this entry,
+                // and `Manager::drop` (`&mut self`) cannot run concurrently.
                 entry.store(co);
-            }
+            },
             Err(err) => {
                 // no coroutine was started, so drop the registration
                 entry.remove();
@@ -213,7 +253,10 @@ impl Drop for Manager {
         let mut sub_coroutines = Vec::new();
         // Cancel every child before waiting for any of them to finish.
         self.co_list.iter().for_each(|co| {
-            if let Some(co) = co.take() {
+            // SAFETY: `Manager::drop` holds `&mut self`, so no `add` is active,
+            // `SubCo::drop` never accesses `CoSlot`, and `iter()` visits each
+            // node at most once.
+            if let Some(co) = unsafe { co.take() } {
                 unsafe { co.coroutine().cancel() };
                 sub_coroutines.push(co);
             }
