@@ -263,14 +263,32 @@ impl Drop for Manager {
         });
 
         // Wait for all children to finish after sending cancellation.
+        //
+        // In normal teardown (non-cancelled parent or OS thread), `co.wait()`
+        // blocks until the child finishes, which runs `SubCo::drop` and unlinks
+        // its entry before `Join::trigger()` wakes us.
+        //
+        // However, when `Manager::drop` runs while unwinding a *cancelled*
+        // parent coroutine, `may`'s `yield_with` sees `cancel.is_canceled()`
+        // and returns immediately without parking (and `yield_back` suppresses
+        // re-panicking because `thread::panicking()` is true). In that case
+        // `co.wait()` is a no-op, so children may still be running here.
         for co in sub_coroutines {
             co.wait();
         }
 
-        // Every child has been joined above, so its SubCo guard has run and
-        // unlinked the entry; anything still in the list is transient. Yield
-        // for a bit to let the removals land, then fall back to sleeping, and
-        // warn periodically in case an entry never disappears.
+        // Wait until every remaining child has finished and dropped its `SubCo`
+        // guard. Because `coroutine::yield_now()` and `coroutine::sleep()` also
+        // short-circuit through `yield_with` when the parent coroutine's cancel
+        // flag is set, using them here would turn this loop into a 100%-CPU
+        // busy spin during parent cancellation. Use `std::thread` yield/sleep
+        // so teardown genuinely backs off instead of busy-waiting.
+        //
+        // Note: `std::thread::sleep` parks the worker OS thread rather than
+        // scheduling other coroutines on it, so a cancelled parent on a
+        // single-worker `may` runtime (`workers == 1`) cannot yield to
+        // unfinished children on the same worker (`may` exposes no public API
+        // to bypass `yield_with`'s cancel check during unwind).
         const SPIN_RETRIES: u32 = 1000;
         const SLEEP_INTERVAL: Duration = Duration::from_millis(1);
         const WARN_INTERVAL: Duration = Duration::from_secs(2);
@@ -281,10 +299,10 @@ impl Drop for Manager {
 
         while !self.co_list.is_empty() {
             if retries < SPIN_RETRIES {
-                coroutine::yield_now();
+                std::thread::yield_now();
                 retries += 1;
             } else {
-                coroutine::sleep(SLEEP_INTERVAL);
+                std::thread::sleep(SLEEP_INTERVAL);
             }
 
             let now = Instant::now();
