@@ -257,7 +257,17 @@ impl Drop for Manager {
         let mut last_warn = start;
         let mut retries = 0;
 
-        while !self.shards.iter_mut().all(|shard| shard.lock().is_empty()) {
+        loop {
+            let remaining = self
+                .shards
+                .iter_mut()
+                .map(|shard| shard.lock().len())
+                .sum::<usize>();
+
+            if remaining == 0 {
+                break;
+            }
+
             if retries < SPIN_RETRIES {
                 std::thread::yield_now();
                 retries += 1;
@@ -268,7 +278,6 @@ impl Drop for Manager {
             let now = Instant::now();
             if now.duration_since(last_warn) >= WARN_INTERVAL {
                 last_warn = now;
-                let remaining: usize = self.shards.iter_mut().map(|shard| shard.lock().len()).sum();
                 eprintln!(
                     "co_managed: warning: manager teardown has been waiting for {remaining} sub \
                      coroutine(s) to unregister for {:?}",
